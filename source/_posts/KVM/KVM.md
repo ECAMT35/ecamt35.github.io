@@ -220,3 +220,59 @@ virsh -c qemu:///session
 >
 >2. Windows 11 要求设备具备 Secure Boot 能力。在最终安装前进行设置，概况 ->虚拟机管理程序详情 ->固件 ->OVMF_CODE.secboot.4m.fd
 >3. Windows 11 要求设备必须满足 4G 以上的内存，否则无法安装
+
+# 常见问题
+
+## 放行规则缺失
+
+规则缺失，导致连不上宿主机网络。大概率是装了 docker 导致的。先看放行规则是否完整：
+
+```sh
+sudo iptables -S FORWARD | grep LIBVIRT
+```
+
+正常应该输出三行，有这三行 = libvirt 的放行规则在位，客户机的包能过 `FORWARD`。
+
+```sh
+-A FORWARD -j LIBVIRT_FWX
+-A FORWARD -j LIBVIRT_FWI
+-A FORWARD -j LIBVIRT_FWO
+```
+
+若没有则需要自行处理。规则缺失分两种情况，压根没写，还是写到了别的表里。先分清：
+
+```sh
+sudo nft list tables | grep -i libvirt
+```
+
+- 有 `table ip libvirt_network` → 方式一
+- 没输出 → 方式二
+
+### 方式一：libvirt 用错了防火墙后端
+
+**原因**：防火墙规则按表分开存放，docker 和 libvirt 写进了不同的表。
+
+- docker 写进 `filter` 表，并规定 " 转发流量默认丢弃 "；
+- libvirt 写进自己新建的 `libvirt_network` 表，规定了 " 虚拟机流量放行 "。
+
+虚拟机发往外网的包，要经过 " 转发 " 这一关，而这一关会把**所有表都检查一遍**，但规则是：**任何一张表说了丢弃，包就没了**，后面的表没机会再说放行。
+
+`filter` 表先看这个包，它不在 docker 的容器名单里，按 " 默认丢弃 " 处理 → 包没了，libvirt 那张表根本没轮到。
+
+改法是把 libvirt 切回 iptables 后端，让它的规则回到 `filter` 表、并且插在链的最前面：
+
+```sh
+printf '\nfirewall_backend = "iptables"\n' | sudo tee -a /etc/libvirt/network.conf
+sudo systemctl restart libvirtd
+```
+
+### 方式二：规则被其他程序清掉
+
+docker 重启、VPN/代理客户端启动时会重写规则表，把 libvirt 的规则连带清掉，而 libvirt 只在网络启动那一刻写规则，之后不管，所以不会自己恢复。
+
+```sh
+sudo virsh net-destroy default && sudo virsh net-start default
+```
+
+客户机会断网一两秒，网卡闪一下，不用关机。
+
